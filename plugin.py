@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-import contextlib
-import gzip
 import json
 import os
 import time
 from functools import partial
+from pathlib import Path
 from shutil import rmtree
-from typing import ClassVar
-from urllib.request import Request as HttpRequest, urlopen
 
 import sublime
 from LSP.plugin import (
@@ -19,6 +16,13 @@ from LSP.plugin import (
     Request,
     Session,
     uri_from_view,
+)
+from lsp_utils import (
+    InstallDirectory,
+    PlatformAssets,
+    download_and_extract_github_asset,
+    fetch_latest_github_release_tag,
+    select_platform_asset,
 )
 
 __all__ = [
@@ -32,11 +36,21 @@ __all__ = [
 ]
 
 PACKAGE_NAME = str(__spec__.parent)
+REPOSITORY = "tamasfe/taplo"
+ASSETS: PlatformAssets = {
+    "linux-arm64": "taplo-linux-aarch64.gz",
+    "linux-x32": "taplo-linux-x86.gz",
+    "linux-x64": "taplo-linux-x86_64.gz",
+    "osx-arm64": "taplo-darwin-aarch64.gz",
+    "osx-x64": "taplo-darwin-x86_64.gz",
+    "windows-arm64": "taplo-windows-aarch64.gz",
+    "windows-x32": "taplo-windows-x86.gz",
+    "windows-x64": "taplo-windows-x86_64.gz",
+}
+BINARY = "taplo.exe" if sublime.platform() == "windows" else "taplo"
 
 
 class TaploPlugin(LspPlugin):
-    resolved_server_version: ClassVar[str] = ''
-
     # ---- public API methods ----
 
     @classmethod
@@ -44,11 +58,16 @@ class TaploPlugin(LspPlugin):
         configuration = context.configuration
 
         requested_server_version = str(configuration.root_settings.get("server_version", "latest"))
-        if cls.needs_update_or_installation(requested_server_version):
-            cls.install_or_update()
+        server_version = cls.resolve_server_version(requested_server_version)
+        asset = select_platform_asset(ASSETS)
+        install_dir = InstallDirectory(cls.plugin_storage_path, "server", server_version, asset)
+        server_dir = install_dir.install(
+            partial(cls.download_server, server_version, asset)
+        )
+        cls.remove_legacy_installation()
 
         context.variables.update({
-            "server_file": cls.server_binary_path(),
+            "server_file": str(server_dir / BINARY),
             "server_path": cls.storage_path()
         })
         # ensure configured cache path exists, as taplo doesn't do that itself.
@@ -57,59 +76,39 @@ class TaploPlugin(LspPlugin):
         os.makedirs(cache_path, exist_ok=True)
 
     @classmethod
-    def needs_update_or_installation(cls, requested_server_version: str) -> bool:
-        server_binary_path = cls.server_binary_path()
-        is_upgrade = os.path.isfile(server_binary_path)
-        if is_upgrade:
-            next_update_check, installed_server_version = cls.load_metadata()
-        else:
-            next_update_check, installed_server_version = 0, ""
+    def resolve_server_version(cls, requested_server_version: str) -> str:
+        """Return the server version to use, checking for a new release at most once a week."""
+        if requested_server_version != "latest":
+            return requested_server_version
+        next_update_check, latest_server_version = cls.load_metadata()
+        if latest_server_version and int(time.time()) < next_update_check:
+            return latest_server_version
+        try:
+            latest_server_version = fetch_latest_github_release_tag(REPOSITORY)
+        except Exception:
+            if not latest_server_version:
+                raise
+            cls.save_metadata(False, latest_server_version)
+            return latest_server_version
+        cls.save_metadata(True, latest_server_version)
+        return latest_server_version
 
-        cls.resolved_server_version = requested_server_version
-        if cls.resolved_server_version == "latest":
-            if int(time.time()) >= next_update_check:
-                try:
-                    available_version = cls.available_version()
-                    if available_version != installed_server_version:
-                        cls.resolved_server_version = available_version
-                        return True
-                except BaseException:
-                    cls.save_metadata(False, installed_server_version)
-
-            return False
-
-        return cls.resolved_server_version != installed_server_version
+    @staticmethod
+    def download_server(version: str, asset: str, path: Path) -> None:
+        # The asset is a gzipped binary, which is decompressed into `BINARY`.
+        download_and_extract_github_asset(
+            REPOSITORY, version, asset, path, filename=f"{BINARY}.gz", executables=[BINARY]
+        )
 
     @classmethod
-    def install_or_update(cls) -> None:
-        if not cls.resolved_server_version:
-            raise RuntimeError()
-
-        os.makedirs(cls.storage_path(), exist_ok=True)
-
-        # streaming downlad and ungzip server binary
-        server_binary_path = cls.server_binary_path()
-        with contextlib.closing(urlopen(cls.download_url(cls.resolved_server_version))) as response:
-            with gzip.GzipFile(fileobj=response) as arc, open(server_binary_path, "wb") as out:
-                while True:
-                    block = arc.read(5 * 1024 * 1024)
-                    if not block:
-                        break
-                    out.write(block)
-
-        os.chmod(server_binary_path, 0o755)
-
-        # write update cookie
-        cls.save_metadata(True, cls.resolved_server_version)
+    def remove_legacy_installation(cls) -> None:
+        """Remove the server that previous releases downloaded directly into the package storage."""
+        try:
+            (cls.plugin_storage_path / BINARY).unlink()
+        except OSError:
+            pass  # Already removed, or still in use (on Windows) and retried on the next start.
 
     # ---- internal methods -----
-
-    @classmethod
-    def available_version(cls) -> str:
-        # response url ends with latest available version number
-        request = HttpRequest(url=f"{cls.repo_url()}/releases/latest", method="HEAD")
-        with contextlib.closing(urlopen(request)) as response:
-            return response.url.rstrip("/").rsplit("/", 1)[1]
 
     @classmethod
     def cleanup(cls) -> None:
@@ -134,32 +133,6 @@ class TaploPlugin(LspPlugin):
         rmtree(storage_path, ignore_errors=True)
 
     @classmethod
-    def repo_url(cls) -> str:
-        return "https://github.com/tamasfe/taplo"
-
-    @classmethod
-    def download_url(cls, version: str) -> str:
-        release_assets = {
-            "linux-arm64": "taplo-linux-aarch64.gz",
-            "linux-x32": "taplo-linux-x86.gz",
-            "linux-x64": "taplo-linux-x86_64.gz",
-            "osx-arm64": "taplo-darwin-aarch64.gz",
-            "osx-x64": "taplo-darwin-x86_64.gz",
-            "windows-arm64": "taplo-windows-aarch64.gz",
-            "windows-x32": "taplo-windows-x86.gz",
-            "windows-x64": "taplo-windows-x86_64.gz",
-        }
-        asset = release_assets[f"{sublime.platform()}-{sublime.arch()}"]
-        return f"{cls.repo_url()}/releases/download/{version}/{asset}"
-
-    @classmethod
-    def server_binary_path(cls) -> str:
-        name = os.path.join(cls.storage_path(), "taplo")
-        if sublime.platform() == "windows":
-            name += ".exe"
-        return name
-
-    @classmethod
     def storage_path(cls) -> str:
         return str(cls.plugin_storage_path)
 
@@ -179,6 +152,7 @@ class TaploPlugin(LspPlugin):
     @classmethod
     def save_metadata(cls, success: bool, version: str) -> None:
         next_run_delay = (7 * 24 * 60 * 60) if success else (6 * 60 * 60)
+        os.makedirs(cls.storage_path(), exist_ok=True)
         with open(cls.metadata_file(), "w") as fobj:
             json.dump(
                 {
